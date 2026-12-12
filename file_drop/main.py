@@ -56,7 +56,7 @@ SITE_URL = "https://www.Axkuon.ru"
 VK_URL = "https://vk.ru/axkuon"
 MAX_URL = "https://max.ru/channel_axkuon"
 
-
+# загрузка перевода
 def load_translations():
     candidates = []
     if getattr(sys, 'frozen', False):
@@ -77,13 +77,13 @@ def load_translations():
 
 LANGUAGES = load_translations()
 
-
+# папка сохранения
 def get_default_save_dir():
     path = os.path.join(os.path.expanduser("~"), "Downloads", "FileDrop_Download")
     os.makedirs(path, exist_ok=True)
     return path
 
-
+# подгрузка настроек
 def load_settings():
     defaults = {
         "save_dir": get_default_save_dir(),
@@ -109,12 +109,12 @@ def load_settings():
     except:
         return defaults
 
-
+# сохранение настроек
 def save_settings(s):
     with open(SETTINGS_FILE, 'w', encoding="utf-8") as f:
         json.dump(s, f, indent=2, ensure_ascii=False)
 
-
+# выбор языка
 def get_system_language():
     try:
         lang = locale.getlocale()[0] or ""
@@ -128,7 +128,7 @@ def get_system_language():
             return "ru"
     return "en"
 
-
+# проверка обновлений
 def check_github_update(current_version):
     try:
         req = urllib.request.Request(GITHUB_API, headers={'User-Agent': 'FileDrop'})
@@ -287,7 +287,7 @@ class SelectorButton(QPushButton):
 # ============================================
 
 class DropZone(QLabel):
-    file_dropped = Signal(str)
+    files_dropped = Signal(list)          # было Signal(str)
 
     def __init__(self, tr, parent=None):
         super().__init__(parent)
@@ -313,16 +313,18 @@ class DropZone(QLabel):
         self.setObjectName("dropzone")
         self.style().unpolish(self); self.style().polish(self)
         urls = event.mimeData().urls()
-        if urls:
-            path = urls[0].toLocalFile()
-            if os.path.isfile(path):
-                self.file_dropped.emit(path)
+        paths = [u.toLocalFile() for u in urls if u.isLocalFile()]
+        paths = [p for p in paths if os.path.isfile(p)]
+        if paths:
+            self.files_dropped.emit(paths)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            path, _ = QFileDialog.getOpenFileName(self, self.tr.get("select_file", "Select file"))
-            if path:
-                self.file_dropped.emit(path)
+            paths, _ = QFileDialog.getOpenFileNames(   # было getOpenFileName
+                self, self.tr.get("select_file", "Select file")
+            )
+            if paths:
+                self.files_dropped.emit(paths)
 
 
 # ============================================
@@ -852,7 +854,7 @@ class MainWindow(QMainWindow):
         self.client_signals.progress_update.connect(self.on_progress)
         self.client_signals.transfer_complete.connect(self.on_transfer_done)
 
-        self.selected_file = None
+        self.selected_files = []
         self.received_files = []
         self._pending_send_ip = None
 
@@ -983,7 +985,7 @@ class MainWindow(QMainWindow):
         layout.addSpacing(10)
 
         self.dropzone = DropZone(self.tr)
-        self.dropzone.file_dropped.connect(self.on_file_dropped)
+        self.dropzone.files_dropped.connect(self.on_files_dropped)
         layout.addWidget(self.dropzone)
 
         self.file_label = QLabel("")
@@ -1020,12 +1022,23 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return page
 
-    def on_file_dropped(self, path):
-        self.selected_file = path
-        name = os.path.basename(path)
-        size = os.path.getsize(path) / 1024
-        self.file_label.setText(f"📄  {name}  •  {size:.1f} {self.tr.get('kb', 'KB')}")
-        self.dropzone.setText(f"📄\n\n{name}")
+    def on_files_dropped(self, paths):
+        self.selected_files = paths
+        if not paths:
+            return
+
+        if len(paths) == 1:
+            name = os.path.basename(paths[0])
+            size = os.path.getsize(paths[0]) / 1024
+            self.file_label.setText(f"📄  {name}  •  {size:.1f} {self.tr.get('kb', 'KB')}")
+            self.dropzone.setText(f"📄\n\n{name}")
+        else:
+            total = sum(os.path.getsize(p) for p in paths) / 1024
+            self.file_label.setText(
+                f"📄  {len(paths)} files  •  {total:.1f} {self.tr.get('kb', 'KB')}"
+            )
+            self.dropzone.setText(f"📄\n\n{len(paths)} files")
+
         self.send_btn.setEnabled(True)
 
     # ============ RECEIVE PAGE ============
@@ -1406,7 +1419,7 @@ class MainWindow(QMainWindow):
     # ============ SEND ============
 
     def send_file(self):
-        if not self.selected_file:
+        if not self.selected_files:
             return
         ip = self.ip_input.get_ip()
         if not ip:
@@ -1483,21 +1496,28 @@ class MainWindow(QMainWindow):
         cl = FileTransferClient(ip, PORT)
         try:
             if not await cl.ping():
-                self.client_signals.transfer_complete.emit(False, self.tr.get("device_unreachable", "Device unreachable"))
+                self.client_signals.transfer_complete.emit(
+                    False, self.tr.get("device_unreachable", "Device unreachable")
+                )
                 return
-            await cl.send_file(
-                self.selected_file,
+
+            await cl.send_files(
+                self.selected_files,
                 progress_callback=lambda s, t: self.client_signals.progress_update.emit(s, t)
             )
 
-            file_name = os.path.basename(self.selected_file)
-            file_size = os.path.getsize(self.selected_file)
-            egg, updated_settings = check_easter_egg(file_name, file_size, SETTINGS_FILE)
-            if egg:
-                self.settings = updated_settings
-                self.show_easter_egg(egg)
+            # пасхалки проверяем для каждого файла
+            for path in self.selected_files:
+                file_name = os.path.basename(path)
+                file_size = os.path.getsize(path)
+                egg, updated_settings = check_easter_egg(file_name, file_size, SETTINGS_FILE)
+                if egg:
+                    self.settings = updated_settings
+                    self.show_easter_egg(egg)
 
-            self.client_signals.transfer_complete.emit(True, self.tr.get("success_sent", "File sent!"))
+            self.client_signals.transfer_complete.emit(
+                True, self.tr.get("success_sent", "File sent!")
+            )
         except Exception as e:
             self.client_signals.transfer_complete.emit(False, str(e))
 
